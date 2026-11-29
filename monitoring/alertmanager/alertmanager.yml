@@ -1,0 +1,26 @@
+# Alertmanager: группировка и отправка оповещений.
+# Получатель — webhook (сервис alert-webhook пишет каждое оповещение в свой лог:
+#   docker logs -f alert-webhook).
+# Telegram/почту можно подключить, добавив соответствующий receiver.
+route:
+  receiver: webhook
+  group_by: [alertname, cluster]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 1h
+  routes:
+    - matchers: [severity="critical"]
+      receiver: webhook
+      group_wait: 5s
+
+receivers:
+  - name: webhook
+    webhook_configs:
+      - url: http://alert-webhook:8080/alerts
+        send_resolved: true
+
+# Пока брокер недоступен, не дублировать предупреждение о деградации кластера
+inhibit_rules:
+  - source_matchers: [alertname="KafkaBrokerDown"]
+    target_matchers: [alertname="KafkaClusterDegraded"]
+    equal: [cluster]

@@ -1,0 +1,49 @@
+groups:
+  - name: kafka
+    rules:
+      # Главный алерт: брокер недоступен (процесс упал или контейнер остановлен)
+      - alert: KafkaBrokerDown
+        expr: up{job="kafka"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Брокер {{ $labels.instance }} ({{ $labels.cluster }}) недоступен"
+          description: "Prometheus не может получить метрики брокера {{ $labels.instance }} кластера {{ $labels.cluster }} дольше 30 секунд."
+
+      # Кластер работает не в полном составе
+      - alert: KafkaClusterDegraded
+        expr: count by (cluster) (up{job="kafka"} == 1) < 3
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Кластер {{ $labels.cluster }}: работает брокеров — {{ $value }} из 3"
+          description: "При min.insync.replicas=2 кластер выдержит потерю ещё не более одного брокера."
+
+      - alert: KafkaUnderReplicatedPartitions
+        expr: sum by (cluster, instance) (kafka_server_replicamanager_underreplicatedpartitions) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} ({{ $labels.cluster }}): недореплицированных партиций — {{ $value }}"
+          description: "Часть реплик отстаёт или недоступна; отказоустойчивость снижена."
+
+      - alert: KafkaOfflinePartitions
+        expr: max by (cluster) (kafka_controller_kafkacontroller_offlinepartitionscount) > 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Кластер {{ $labels.cluster }}: партиций без лидера — {{ $value }}"
+          description: "Партиции недоступны для чтения и записи."
+
+      - alert: KafkaNoActiveController
+        expr: sum by (cluster) (kafka_controller_kafkacontroller_activecontrollercount) != 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Кластер {{ $labels.cluster }}: активных контроллеров — {{ $value }} (ожидается 1)"
+          description: "Нет активного контроллера KRaft либо их несколько."

@@ -1,0 +1,37 @@
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 10s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  # Брокеры основного кластера (JMX Exporter)
+  - job_name: kafka
+    static_configs:
+      - targets: ["kafka-1:7071", "kafka-2:7071", "kafka-3:7071"]
+        labels:
+          cluster: main
+      - targets: ["kafka-m1:7071", "kafka-m2:7071", "kafka-m3:7071"]
+        labels:
+          cluster: mirror
+    relabel_configs:
+      # instance = имя брокера без порта (kafka-1, kafka-m2, ...)
+      - source_labels: [__address__]
+        regex: "([^:]+):.*"
+        target_label: instance
+        replacement: "$1"
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]

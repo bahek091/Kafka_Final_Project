@@ -1,0 +1,451 @@
+name: marketplace
+
+# ---------------------------------------------------------------------------
+# Общие настройки брокеров Kafka (KRaft, broker+controller в одном процессе).
+# Все слушатели — SSL с обязательной клиентской аутентификацией (mTLS).
+# Principal = CN сертификата (ssl.principal.mapping.rules), по нему работают ACL.
+# ---------------------------------------------------------------------------
+x-kafka-env: &kafka-env
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:SSL,EXTERNAL:SSL,CONTROLLER:SSL
+  KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+
+  # TLS
+  KAFKA_SSL_KEYSTORE_TYPE: PKCS12
+  KAFKA_SSL_KEYSTORE_PASSWORD: ${SSL_PASSWORD:-praktikum-secret}
+  KAFKA_SSL_KEY_PASSWORD: ${SSL_PASSWORD:-praktikum-secret}
+  KAFKA_SSL_TRUSTSTORE_TYPE: PEM
+  KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/ca.crt
+  KAFKA_SSL_CLIENT_AUTH: required
+  KAFKA_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM: https
+  KAFKA_SSL_PRINCIPAL_MAPPING_RULES: RULE:^CN=([^,]+),.*$$/$$1/,DEFAULT
+
+  # ACL
+  KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
+  KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
+
+  # Отказоустойчивость: 3 реплики, запись подтверждается минимум двумя
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+
+  KAFKA_LOG_DIRS: /var/lib/kafka/data
+  KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+
+  # Мониторинг: JMX Exporter отдаёт метрики брокера на :7071/metrics.
+  # KAFKA_OPTS действует и на CLI-утилиты Kafka внутри контейнера брокера —
+  # запускайте их с пустым KAFKA_OPTS (docker exec -e KAFKA_OPTS= ...), иначе агент
+  # попытается занять уже занятый порт 7071.
+  KAFKA_OPTS: -javaagent:/usr/share/jmx-exporter/jmx_prometheus_javaagent.jar=7071:/etc/jmx-exporter/kafka-broker.yml
+
+x-kafka-main-env: &kafka-main-env
+  <<: *kafka-env
+  CLUSTER_ID: 8UNKLgj-f3cR0lRyquLV2A
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9094,2@kafka-2:9094,3@kafka-3:9094
+  KAFKA_SUPER_USERS: User:kafka-1;User:kafka-2;User:kafka-3;User:admin
+
+x-kafka-mirror-env: &kafka-mirror-env
+  <<: *kafka-env
+  CLUSTER_ID: i_rH-GkL9sCH4rWoI0BAUQ
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-m1:9094,2@kafka-m2:9094,3@kafka-m3:9094
+  KAFKA_SUPER_USERS: User:kafka-m1;User:kafka-m2;User:kafka-m3;User:admin
+
+x-kafka-service: &kafka-service
+  # cp-kafka + JMX Exporter (kafka/Dockerfile)
+  build: ./kafka
+  image: marketplace/kafka:7.7.1
+  restart: unless-stopped
+  volumes:
+    - ./certs:/etc/kafka/secrets:ro
+    - ./monitoring/jmx-exporter/kafka-broker.yml:/etc/jmx-exporter/kafka-broker.yml:ro
+  healthcheck:
+    # Брокер в состоянии RUNNING (BrokerState=3) по метрике JMX Exporter.
+    # Дешевле, чем запускать JVM с kafka-broker-api-versions каждые 15 с в каждом брокере.
+    test: curl -sf localhost:7071/metrics | grep -q '^kafka_server_brokerstate 3'
+    interval: 15s
+    timeout: 20s
+    retries: 10
+    start_period: 30s
+
+services:
+  # =========================== Основной кластер ===========================
+  kafka-1:
+    <<: *kafka-service
+    hostname: kafka-1
+    container_name: kafka-1
+    ports: ["19093:19093"]
+    environment:
+      <<: *kafka-main-env
+      KAFKA_NODE_ID: 1
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:19093,CONTROLLER://0.0.0.0:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-1:9092,EXTERNAL://localhost:19093
+      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/brokers/kafka-1.p12
+
+  kafka-2:
+    <<: *kafka-service
+    hostname: kafka-2
+    container_name: kafka-2
+    ports: ["29093:29093"]
+    environment:
+      <<: *kafka-main-env
+      KAFKA_NODE_ID: 2
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:29093,CONTROLLER://0.0.0.0:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:9092,EXTERNAL://localhost:29093
+      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/brokers/kafka-2.p12
+
+  kafka-3:
+    <<: *kafka-service
+    hostname: kafka-3
+    container_name: kafka-3
+    ports: ["39093:39093"]
+    environment:
+      <<: *kafka-main-env
+      KAFKA_NODE_ID: 3
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:39093,CONTROLLER://0.0.0.0:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:9092,EXTERNAL://localhost:39093
+      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/brokers/kafka-3.p12
+
+  # ======================= Второй кластер (зеркало) =======================
+  kafka-m1:
+    <<: *kafka-service
+    hostname: kafka-m1
+    container_name: kafka-m1
+    ports: ["19193:19193"]
+    environment:
+      <<: *kafka-mirror-env
+      KAFKA_NODE_ID: 1
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:19193,CONTROLLER://0.0.0.0:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-m1:9092,EXTERNAL://localhost:19193
+      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/brokers/kafka-m1.p12
+
+  kafka-m2:
+    <<: *kafka-service
+    hostname: kafka-m2
+    container_name: kafka-m2
+    ports: ["29193:29193"]
+    environment:
+      <<: *kafka-mirror-env
+      KAFKA_NODE_ID: 2
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:29193,CONTROLLER://0.0.0.0:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-m2:9092,EXTERNAL://localhost:29193
+      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/brokers/kafka-m2.p12
+
+  kafka-m3:
+    <<: *kafka-service
+    hostname: kafka-m3
+    container_name: kafka-m3
+    ports: ["39193:39193"]
+    environment:
+      <<: *kafka-mirror-env
+      KAFKA_NODE_ID: 3
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:39193,CONTROLLER://0.0.0.0:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-m3:9092,EXTERNAL://localhost:39193
+      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/brokers/kafka-m3.p12
+
+  # ============ Создание топиков и ACL на обоих кластерах (one-shot) ============
+  kafka-init:
+    image: confluentinc/cp-kafka:7.7.1
+    container_name: kafka-init
+    depends_on:
+      kafka-1: { condition: service_healthy }
+      kafka-2: { condition: service_healthy }
+      kafka-3: { condition: service_healthy }
+      kafka-m1: { condition: service_healthy }
+      kafka-m2: { condition: service_healthy }
+      kafka-m3: { condition: service_healthy }
+    volumes:
+      - ./certs:/etc/kafka/secrets:ro
+      - ./kafka/init:/init:ro
+    entrypoint: ["bash", "/init/init-kafka.sh"]
+    restart: "no"
+
+  # ============ MirrorMaker 2: дублирование данных во второй кластер ============
+  mirror-maker:
+    image: confluentinc/cp-kafka:7.7.1
+    container_name: mirror-maker
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+    volumes:
+      - ./certs:/etc/kafka/secrets:ro
+      - ./mirror-maker:/etc/mirror-maker:ro
+    environment:
+      KAFKA_HEAP_OPTS: -Xms128m -Xmx384m
+      KAFKA_LOG4J_OPTS: -Dlog4j.configuration=file:/etc/kafka/connect-log4j.properties
+    command: ["connect-mirror-maker", "/etc/mirror-maker/mm2.properties"]
+    restart: unless-stopped
+
+  # ============ Kafka Connect: запись отфильтрованных данных в файлы ============
+  connect:
+    image: confluentinc/cp-kafka-connect:7.7.1
+    hostname: connect
+    container_name: connect
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+    ports: ["8083:8083"]
+    volumes:
+      - ./certs:/etc/kafka/secrets:ro
+      - ./connect-output:/data/output
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      CONNECT_REST_ADVERTISED_HOST_NAME: connect
+      CONNECT_REST_PORT: 8083
+      CONNECT_GROUP_ID: connect-cluster
+      # Служебные топики (под префикс connect- выданы ACL), 3 реплики
+      CONNECT_CONFIG_STORAGE_TOPIC: connect-configs
+      CONNECT_OFFSET_STORAGE_TOPIC: connect-offsets
+      CONNECT_STATUS_STORAGE_TOPIC: connect-status
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 3
+      CONNECT_KEY_CONVERTER: org.apache.kafka.connect.storage.StringConverter
+      CONNECT_VALUE_CONVERTER: org.apache.kafka.connect.storage.StringConverter
+      CONNECT_PLUGIN_PATH: /usr/share/java,/usr/share/filestream-connectors
+      CONNECT_CONNECTOR_CLIENT_CONFIG_OVERRIDE_POLICY: All
+      # TLS для worker'а и для consumer'ов коннекторов (principal "connect")
+      CONNECT_SECURITY_PROTOCOL: SSL
+      CONNECT_SSL_TRUSTSTORE_TYPE: PEM
+      CONNECT_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/ca.crt
+      CONNECT_SSL_KEYSTORE_TYPE: PKCS12
+      CONNECT_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/clients/connect.p12
+      CONNECT_SSL_KEYSTORE_PASSWORD: ${SSL_PASSWORD:-praktikum-secret}
+      CONNECT_CONSUMER_SECURITY_PROTOCOL: SSL
+      CONNECT_CONSUMER_SSL_TRUSTSTORE_TYPE: PEM
+      CONNECT_CONSUMER_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/ca.crt
+      CONNECT_CONSUMER_SSL_KEYSTORE_TYPE: PKCS12
+      CONNECT_CONSUMER_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/clients/connect.p12
+      CONNECT_CONSUMER_SSL_KEYSTORE_PASSWORD: ${SSL_PASSWORD:-praktikum-secret}
+      CONNECT_PRODUCER_SECURITY_PROTOCOL: SSL
+      CONNECT_PRODUCER_SSL_TRUSTSTORE_TYPE: PEM
+      CONNECT_PRODUCER_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/ca.crt
+      CONNECT_PRODUCER_SSL_KEYSTORE_TYPE: PKCS12
+      CONNECT_PRODUCER_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/clients/connect.p12
+      CONNECT_PRODUCER_SSL_KEYSTORE_PASSWORD: ${SSL_PASSWORD:-praktikum-secret}
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    healthcheck:
+      test: curl -sf http://localhost:8083/connectors > /dev/null
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 40s
+    restart: unless-stopped
+
+  # Регистрация коннекторов из connect/connectors/*.json (one-shot)
+  connect-init:
+    image: confluentinc/cp-kafka-connect:7.7.1
+    container_name: connect-init
+    depends_on:
+      connect: { condition: service_healthy }
+    volumes:
+      - ./connect:/connect:ro
+    entrypoint: ["bash", "/connect/register-connectors.sh"]
+    restart: "no"
+
+  # ==================== Аналитика: HDFS (Data Lake) + Spark ====================
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    hostname: namenode
+    container_name: namenode
+    ports: ["9870:9870"]           # веб-интерфейс HDFS
+    volumes:
+      - hdfs-namenode:/hadoop/dfs/name
+    environment: &hdfs-env
+      CLUSTER_NAME: marketplace
+      CORE_CONF_fs_defaultFS: hdfs://namenode:9000
+      HDFS_CONF_dfs_replication: 1
+      HDFS_CONF_dfs_permissions_enabled: "false"
+      HDFS_CONF_dfs_namenode_datanode_registration_ip___hostname___check: "false"
+      HADOOP_HEAPSIZE_MAX: 384m
+    restart: unless-stopped
+
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    hostname: datanode
+    container_name: datanode
+    depends_on: [namenode]
+    volumes:
+      - hdfs-datanode:/hadoop/dfs/data
+    environment:
+      <<: *hdfs-env
+      SERVICE_PRECONDITION: namenode:9870
+    restart: unless-stopped
+
+  spark-master:
+    image: apache/spark:3.5.3-java17
+    hostname: spark-master
+    container_name: spark-master
+    ports: ["8090:8080"]           # веб-интерфейс Spark: http://localhost:8090
+    environment:
+      SPARK_DAEMON_MEMORY: 256m
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master",
+              "--host", "spark-master", "--port", "7077", "--webui-port", "8080"]
+    restart: unless-stopped
+
+  spark-worker:
+    image: apache/spark:3.5.3-java17
+    hostname: spark-worker
+    container_name: spark-worker
+    depends_on: [spark-master]
+    environment:
+      SPARK_DAEMON_MEMORY: 256m
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker",
+              "--cores", "2", "--memory", "1g", "--webui-port", "8081", "spark://spark-master:7077"]
+    restart: unless-stopped
+
+  # Consumer: второй кластер Kafka -> HDFS (/data/raw/<topic>/dt=.../part-*.jsonl)
+  hdfs-loader:
+    build: { context: ., target: analytics }
+    image: marketplace/analytics
+    container_name: hdfs-loader
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      datanode: { condition: service_started }
+    volumes:
+      - ./certs:/app/certs:ro
+    environment:
+      KAFKA_MIRROR_BOOTSTRAP_SERVERS: kafka-m1:9092,kafka-m2:9092,kafka-m3:9092
+      HDFS_URL: hdfs://namenode:9000
+      HADOOP_USER_NAME: analytics
+      JAVA_TOOL_OPTIONS: -Xmx256m
+    command: ["loader"]
+    restart: unless-stopped
+
+  # Цикл: Spark-задача (HDFS -> аналитика, рекомендации -> HDFS) + Producer (HDFS -> Kafka)
+  analytics-job:
+    build: { context: ., target: analytics-job }
+    image: marketplace/analytics-job
+    hostname: analytics-job
+    container_name: analytics-job
+    depends_on: [spark-worker, hdfs-loader]
+    volumes:
+      - ./certs:/app/certs:ro
+    environment:
+      SPARK_MASTER: spark://spark-master:7077
+      HDFS_URL: hdfs://namenode:9000
+      HADOOP_USER_NAME: analytics
+      KAFKA_MIRROR_BOOTSTRAP_SERVERS: kafka-m1:9092,kafka-m2:9092,kafka-m3:9092
+      ANALYTICS_INTERVAL_SECONDS: 300
+    restart: unless-stopped
+
+  # ========== Мониторинг: Prometheus + Grafana + Alertmanager ==========
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: prometheus
+    ports: ["9090:9090"]
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=3d
+      - --web.enable-lifecycle
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: alertmanager
+    ports: ["9093:9093"]
+    volumes:
+      - ./monitoring/alertmanager:/etc/alertmanager:ro
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml"]
+    restart: unless-stopped
+
+  # Получатель оповещений Alertmanager: пишет каждое оповещение в лог (docker logs -f alert-webhook)
+  alert-webhook:
+    image: mendhak/http-https-echo:34
+    container_name: alert-webhook
+    environment:
+      HTTP_PORT: 8080
+      LOG_IGNORE_PATH: /favicon.ico
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.2.2
+    container_name: grafana
+    ports: ["3030:3000"]           # http://localhost:3030 (admin/admin)
+    depends_on: [prometheus]
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/kafka-overview.json
+      GF_USERS_DEFAULT_LANGUAGE: ru-RU
+    restart: unless-stopped
+
+  # ============================ Java-сервисы ============================
+  # Образы собираются из Dockerfile (многоэтапная сборка Maven).
+
+  # Потоковая фильтрация запрещённых товаров (Kafka Streams)
+  stream-processor:
+    build: { context: ., target: stream-processor }
+    image: marketplace/stream-processor
+    container_name: stream-processor
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+    volumes:
+      - ./certs:/app/certs:ro
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      STREAMS_STATE_DIR: /tmp/kafka-streams
+    command: ["filter"]
+    restart: unless-stopped
+
+  # ---------- Утилиты, запускаются по требованию (профиль apps) ----------
+
+  # SHOP API: отправка товаров из data/products.json
+  #   docker compose run --rm shop-api
+  shop-api:
+    build: { context: ., target: shop-api }
+    image: marketplace/shop-api
+    profiles: ["apps"]
+    volumes:
+      - ./data:/app/data:ro
+      - ./certs:/app/certs:ro
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+    restart: "no"
+
+  # Управление списком запрещённых товаров
+  #   docker compose run --rm banned-cli add 99001 "Причина"
+  #   docker compose run --rm banned-cli remove 99001
+  #   docker compose run --rm banned-cli list
+  banned-cli:
+    image: marketplace/stream-processor
+    profiles: ["apps"]
+    depends_on: []
+    volumes:
+      - ./certs:/app/certs:ro
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+    entrypoint: ["java", "-jar", "app.jar", "banned"]
+    command: ["list"]
+    restart: "no"
+
+  # CLIENT API: поиск и рекомендации
+  #   docker compose run --rm client-api --user user_001 search часы
+  #   docker compose run --rm client-api --user user_001 recommend
+  #   docker compose run --rm client-api --user user_001        (интерактивный режим)
+  client-api:
+    build: { context: ., target: client-api }
+    image: marketplace/client-api
+    profiles: ["apps"]
+    stdin_open: true
+    tty: true
+    volumes:
+      - ./certs:/app/certs:ro
+      - ./connect-output:/app/connect-output:ro
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+      KAFKA_MIRROR_BOOTSTRAP_SERVERS: kafka-m1:9092,kafka-m2:9092,kafka-m3:9092
+    restart: "no"
+
+volumes:
+  hdfs-namenode:
+  hdfs-datanode:
+  prometheus-data:
