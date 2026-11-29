@@ -1,0 +1,83 @@
+# Правила JMX Exporter для брокеров Kafka (KRaft).
+# Экспортируются только нужные MBean'ы — это снижает нагрузку на брокер и объём метрик.
+lowercaseOutputName: true
+lowercaseOutputLabelNames: true
+
+includeObjectNames:
+  - "kafka.server:type=BrokerTopicMetrics,*"
+  - "kafka.server:type=ReplicaManager,*"
+  - "kafka.server:type=KafkaRequestHandlerPool,*"
+  - "kafka.controller:type=KafkaController,*"
+  # Гистограммы RequestMetrics дорогие (перцентили считаются при каждом чтении) —
+  # берём только нужные типы запросов, а не все сотни MBean'ов
+  - "kafka.network:type=RequestMetrics,name=TotalTimeMs,request=Produce"
+  - "kafka.network:type=RequestMetrics,name=TotalTimeMs,request=FetchConsumer"
+  - "kafka.network:type=RequestMetrics,name=TotalTimeMs,request=FetchFollower"
+  - "kafka.network:type=RequestMetrics,name=TotalTimeMs,request=Metadata"
+  - "kafka.network:type=RequestMetrics,name=RequestsPerSec,*"
+  - "kafka.network:type=SocketServer,*"
+  - "kafka.log:type=LogManager,*"
+  - "kafka.server:type=raft-metrics,*"
+  - "kafka.server:type=KafkaServer,name=BrokerState"
+
+rules:
+  # Трафик по топикам: kafka_server_brokertopicmetrics_{messagesin,bytesin,bytesout,...}_total{topic}
+  - pattern: kafka.server<type=BrokerTopicMetrics, name=(.+)PerSec, topic=(.+)><>Count
+    name: kafka_server_brokertopicmetrics_$1_total
+    type: COUNTER
+    labels:
+      topic: "$2"
+  # Трафик брокера в целом (без разбивки по топикам)
+  - pattern: kafka.server<type=BrokerTopicMetrics, name=(.+)PerSec><>Count
+    name: kafka_server_brokertopicmetrics_$1_total
+    type: COUNTER
+
+  # Репликация: UnderReplicatedPartitions, PartitionCount, LeaderCount, OfflineReplicaCount, ...
+  - pattern: kafka.server<type=ReplicaManager, name=(.+)PerSec><>Count
+    name: kafka_server_replicamanager_$1_total
+    type: COUNTER
+  - pattern: kafka.server<type=ReplicaManager, name=(.+)><>Value
+    name: kafka_server_replicamanager_$1
+    type: GAUGE
+
+  # Загрузка потоков обработки запросов (1 = простаивают, 0 = перегружены)
+  - pattern: kafka.server<type=KafkaRequestHandlerPool, name=RequestHandlerAvgIdlePercent><>OneMinuteRate
+    name: kafka_server_requesthandler_avg_idle_ratio
+    type: GAUGE
+
+  # Контроллер KRaft: ActiveControllerCount, OfflinePartitionsCount, GlobalTopicCount, ...
+  - pattern: kafka.controller<type=KafkaController, name=(.+)><>Value
+    name: kafka_controller_kafkacontroller_$1
+    type: GAUGE
+
+  # Время обработки запросов (перцентили) и число запросов
+  - pattern: kafka.network<type=RequestMetrics, name=TotalTimeMs, request=(Produce|FetchConsumer|FetchFollower|Metadata)><>(\d+)thPercentile
+    name: kafka_network_requestmetrics_totaltimems
+    type: GAUGE
+    labels:
+      request: "$1"
+      quantile: "0.$2"
+  - pattern: kafka.network<type=RequestMetrics, name=RequestsPerSec, request=(.+), version=(.+)><>Count
+    name: kafka_network_requestmetrics_requests_total
+    type: COUNTER
+    labels:
+      request: "$1"
+      version: "$2"
+  - pattern: kafka.network<type=SocketServer, name=NetworkProcessorAvgIdlePercent><>Value
+    name: kafka_network_processor_avg_idle_ratio
+    type: GAUGE
+
+  # Логи: число каталогов вне строя
+  - pattern: kafka.log<type=LogManager, name=OfflineLogDirectoryCount><>Value
+    name: kafka_log_offline_log_directory_count
+    type: GAUGE
+
+  # KRaft: лидер кворума, отставание метаданных
+  - pattern: "kafka.server<type=raft-metrics><>(current-leader|current-epoch|high-watermark|commit-latency-avg)"
+    name: kafka_raft_$1
+    type: GAUGE
+
+  # Состояние брокера: 3 = RUNNING (используется и в healthcheck контейнера)
+  - pattern: kafka.server<type=KafkaServer, name=BrokerState><>Value
+    name: kafka_server_brokerstate
+    type: GAUGE
